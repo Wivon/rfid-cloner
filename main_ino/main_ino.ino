@@ -43,13 +43,20 @@ byte masterDataPagesCount = 0;
 bool masterTagRead = false;
 int cloneCount = 0;
 
+// Custom UID mode
+byte customUID[4];
+bool customUIDMode = false;
+
 enum State {
+  MENU_SELECT,
+  CUSTOM_UID_INPUT,
+  CUSTOM_UID_CLONING,
   WAITING_MASTER,
   MASTER_ACQUIRED,
   CLONING
 };
 
-State currentState = WAITING_MASTER;
+State currentState = MENU_SELECT;
 
 void setup() {
   Serial.begin(9600);
@@ -67,11 +74,112 @@ void setup() {
   Serial.println(F("========================================"));
   Serial.println();
 
-  promptForMasterBadge();
+  showMenu();
 }
 
 void loop() {
   switch (currentState) {
+    case MENU_SELECT:
+      // Wait for user to choose mode
+      if (Serial.available()) {
+        char choice = Serial.read();
+        // Clear any remaining input
+        while (Serial.available()) Serial.read();
+
+        if (choice == '1' || choice == 'c' || choice == 'C') {
+          Serial.println(F("\n--- CLONE MODE SELECTED ---"));
+          customUIDMode = false;
+          currentState = WAITING_MASTER;
+          promptForMasterBadge();
+        } else if (choice == '2' || choice == 'u' || choice == 'U') {
+          Serial.println(F("\n--- CUSTOM UID MODE SELECTED ---"));
+          customUIDMode = true;
+          currentState = CUSTOM_UID_INPUT;
+          promptForCustomUID();
+        } else {
+          Serial.println(F("\nInvalid choice. Please enter 1 or 2."));
+          showMenu();
+        }
+      }
+      break;
+
+    case CUSTOM_UID_INPUT:
+      // Wait for user to enter UID
+      if (Serial.available()) {
+        String input = Serial.readStringUntil('\n');
+        input.trim();
+
+        if (parseHexUID(input)) {
+          Serial.println(F("\n[SUCCESS] Custom UID configured!"));
+          Serial.print(F("UID: "));
+          for (byte i = 0; i < 4; i++) {
+            if (customUID[i] < 0x10) Serial.print("0");
+            Serial.print(customUID[i], HEX);
+            if (i < 3) Serial.print(" ");
+          }
+          Serial.println();
+          Serial.println(F("\n--- ENTERING CUSTOM UID WRITE MODE ---"));
+          Serial.println(F("Present MIFARE 1KB cards to write..."));
+          Serial.println();
+          currentState = CUSTOM_UID_CLONING;
+          blinkLED(3, 200);
+          delay(1000);
+        } else {
+          Serial.println(F("[ERROR] Invalid UID format. Try again."));
+          promptForCustomUID();
+        }
+      }
+      break;
+
+    case CUSTOM_UID_CLONING:
+      // Write custom UID to cards
+      if (mfrc522.PICC_IsNewCardPresent() && mfrc522.PICC_ReadCardSerial()) {
+        Serial.println(F("\n--- New card detected ---"));
+
+        MFRC522::PICC_Type piccType = mfrc522.PICC_GetType(mfrc522.uid.sak);
+        Serial.print(F("Card type: "));
+        Serial.println(mfrc522.PICC_GetTypeName(piccType));
+        Serial.print(F("SAK: 0x"));
+        if (mfrc522.uid.sak < 0x10) Serial.print("0");
+        Serial.println(mfrc522.uid.sak, HEX);
+
+        // Check if it's a MIFARE 1KB (SAK 0x08)
+        if (mfrc522.uid.sak == 0x08) {
+          Serial.print(F("Writing custom UID... "));
+
+          if (writeCustomUID()) {
+            cloneCount++;
+            Serial.println(F("[OK]"));
+            Serial.print(F("Total written: "));
+            Serial.println(cloneCount);
+            blinkLED(2, 100);
+          } else {
+            Serial.println(F("[FAILED]"));
+            Serial.println(F("Write error. Remove card and try again."));
+            blinkLED(5, 100);
+          }
+        } else {
+          Serial.println(F("[WARNING] Not a MIFARE 1KB (SAK should be 0x08)!"));
+          Serial.println(F("Skipping this card."));
+          blinkLED(4, 100);
+        }
+
+        mfrc522.PICC_HaltA();
+        mfrc522.PCD_StopCrypto1();
+        delay(1500);
+      }
+
+      // Check for user commands
+      if (Serial.available()) {
+        char cmd = Serial.read();
+        if (cmd == 'r' || cmd == 'R') {
+          resetToMenu();
+        } else if (cmd == 's' || cmd == 'S') {
+          showCustomUIDStatistics();
+        }
+      }
+      break;
+
     case WAITING_MASTER:
       // Look for new cards
       if (mfrc522.PICC_IsNewCardPresent() && mfrc522.PICC_ReadCardSerial()) {
@@ -627,6 +735,148 @@ void showStatistics() {
   Serial.println(F("========================================"));
   Serial.println(F("\nCommands:"));
   Serial.println(F("  R - Reset and read new master"));
+  Serial.println(F("  S - Show statistics"));
+  Serial.println();
+}
+
+void showMenu() {
+  Serial.println(F("========================================"));
+  Serial.println(F("SELECT MODE:"));
+  Serial.println(F("========================================"));
+  Serial.println(F("1. Clone Mode - Read and clone a tag"));
+  Serial.println(F("2. Custom UID - Type a custom UID"));
+  Serial.println(F("========================================"));
+  Serial.println(F("Enter your choice (1 or 2):"));
+}
+
+void promptForCustomUID() {
+  Serial.println(F("\n>>> Enter 4-byte UID in hexadecimal <<<"));
+  Serial.println(F("Format: XX XX XX XX (e.g., 5A 50 4D 82)"));
+  Serial.println(F("You can use spaces or no spaces"));
+  Serial.println();
+}
+
+bool parseHexUID(String input) {
+  // Remove all spaces and convert to uppercase
+  input.replace(" ", "");
+  input.toUpperCase();
+
+  // Check length (should be 8 hex characters for 4 bytes)
+  if (input.length() != 8) {
+    Serial.println(F("ERROR: UID must be exactly 4 bytes (8 hex characters)"));
+    return false;
+  }
+
+  // Parse each byte
+  for (byte i = 0; i < 4; i++) {
+    String byteStr = input.substring(i * 2, i * 2 + 2);
+
+    // Check if valid hex
+    for (byte j = 0; j < byteStr.length(); j++) {
+      char c = byteStr.charAt(j);
+      if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
+        Serial.print(F("ERROR: Invalid hex character '"));
+        Serial.print(c);
+        Serial.println(F("'"));
+        return false;
+      }
+    }
+
+    // Convert to byte
+    customUID[i] = (byte)strtol(byteStr.c_str(), NULL, 16);
+  }
+
+  return true;
+}
+
+bool writeCustomUID() {
+  // Write 4-byte UID to MIFARE Classic 1K (SAK 0x08)
+  MFRC522::StatusCode status;
+  byte buffer[16];
+
+  Serial.println(F("\n=== CUSTOM UID WRITE ==="));
+  Serial.print(F("Target UID: "));
+  for (byte i = 0; i < 4; i++) {
+    if (customUID[i] < 0x10) Serial.print("0");
+    Serial.print(customUID[i], HEX);
+    Serial.print(" ");
+  }
+  Serial.println();
+
+  // Prepare block 0 with UID
+  for (byte i = 0; i < 4; i++) {
+    buffer[i] = customUID[i];
+  }
+
+  // Calculate BCC (Block Check Character) - XOR of UID bytes
+  buffer[4] = buffer[0] ^ buffer[1] ^ buffer[2] ^ buffer[3];
+
+  // Fill rest of block 0 with default values
+  buffer[5] = 0x00;   // Internal byte
+  buffer[6] = 0x00;   // Internal byte
+  buffer[7] = 0x00;   // Internal byte
+  buffer[8] = 0x00;   // Internal byte
+  buffer[9] = 0x00;   // Internal byte
+  buffer[10] = 0x00;  // Internal byte
+  buffer[11] = 0x00;  // Internal byte
+  buffer[12] = 0x00;  // Internal byte
+  buffer[13] = 0x00;  // Internal byte
+  buffer[14] = 0x00;  // Internal byte
+  buffer[15] = 0x00;  // Internal byte
+
+  Serial.println(F("Attempting to write block 0..."));
+  Serial.print(F("Block 0 data: "));
+  for (byte i = 0; i < 16; i++) {
+    if (buffer[i] < 0x10) Serial.print("0");
+    Serial.print(buffer[i], HEX);
+    Serial.print(" ");
+  }
+  Serial.println();
+
+  // Try Gen1 direct write first
+  status = mfrc522.MIFARE_Write(0, buffer, 16);
+  Serial.print(F("Write result: "));
+  Serial.println(mfrc522.GetStatusCodeName(status));
+
+  if (status == MFRC522::STATUS_OK) {
+    Serial.println(F("✓ UID write successful!"));
+    return true;
+  } else {
+    Serial.println(F("✗ UID write FAILED"));
+    Serial.println(F("Note: This requires a magic card with writable UID (Gen1/Gen2)"));
+    return false;
+  }
+}
+
+void resetToMenu() {
+  Serial.println(F("\n========================================"));
+  Serial.println(F("RESETTING - Returning to main menu..."));
+  Serial.println(F("========================================\n"));
+
+  masterTagRead = false;
+  customUIDMode = false;
+  cloneCount = 0;
+  currentState = MENU_SELECT;
+
+  showMenu();
+}
+
+void showCustomUIDStatistics() {
+  Serial.println(F("\n========================================"));
+  Serial.println(F("CUSTOM UID MODE STATISTICS"));
+  Serial.println(F("========================================"));
+  Serial.print(F("Custom UID: "));
+  for (byte i = 0; i < 4; i++) {
+    if (customUID[i] < 0x10) Serial.print("0");
+    Serial.print(customUID[i], HEX);
+    if (i < 3) Serial.print(" ");
+  }
+  Serial.println();
+  Serial.print(F("\nTotal cards written: "));
+  Serial.println(cloneCount);
+  Serial.println(F("========================================"));
+  Serial.println(F("\nCommands:"));
+  Serial.println(F("  R - Return to main menu"));
   Serial.println(F("  S - Show statistics"));
   Serial.println();
 }
